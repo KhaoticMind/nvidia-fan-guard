@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-nvidia-fan-guard: Hardware-agnostic NVML fan-curve + power feed-forward + thermal soft-throttle daemon.
+nvidia-fan-guard: Hardware-agnostic NVML fan-curve + power feed-forward + 2-stage thermal guard daemon.
 
 Features:
-- Auto-discovers NVIDIA GPUs, fan counts, default/min power limits, and VBIOS thermal thresholds via NVML.
-- Fast thermal response using power-based feed-forward (scaled to each GPU's own TDP, no fixed Watt constants).
-- Asymmetric ramp: accelerates immediately on load/temperature rise, decelerates smoothly after a hold period.
-- Thermal soft-throttle: temporarily caps power limit before VBIOS slowdown/shutdown thresholds are reached.
-- Safe shutdown: restores automatic GPU fan control and default power limits on SIGTERM/SIGINT.
+- Auto-discovers NVIDIA GPUs, fan counts, default/min power limits, max graphics clocks, and VBIOS thermal
+  thresholds via NVML (no hardcoded GPU specs).
+- Fast thermal response using power-based feed-forward (scaled to each GPU's own TDP).
+- Asymmetric fan ramp: accelerates immediately on load/temperature rise, decelerates smoothly after a hold period.
+- 2-stage thermal guard with anti-ping-pong hold time:
+  * Stage 1: temporarily lowers NVML power limit (e.g. 83% of default TDP) at on_temp_c.
+  * Stage 2 (emergency): temporarily caps max graphics clock via NVML (e.g. 70% of max clock) at emergency_temp_c,
+    cutting real power draw even below a VBIOS minimum power-limit floor.
+- Fail-safe shutdown: restores automatic GPU fan control, default power limits, and unlocked clocks on SIGTERM/SIGINT.
 """
 
 import argparse
@@ -22,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 NVML_TEMP_GPU = 0
+NVML_CLOCK_GRAPHICS = 0
 NVML_THRESHOLD_SLOWDOWN = 1
 
 running = True
@@ -81,9 +86,12 @@ class Config:
         default_factory=lambda: [(0.45, 0), (0.65, 70), (0.85, 100)]
     )
     guard_enabled: bool = True
-    guard_on_temp_c: Optional[int] = None   # None => auto (slowdown - 7C)
-    guard_off_temp_c: Optional[int] = None  # None => auto (slowdown - 13C)
+    guard_on_temp_c: Optional[int] = None        # None => auto (slowdown - 11C)
+    guard_off_temp_c: Optional[int] = None       # None => auto (on_temp_c - 7C)
     guard_power_ratio: float = 0.83
+    guard_hold_seconds: float = 15.0
+    guard_emergency_temp_c: Optional[int] = None # None => auto (on_temp_c + 3C)
+    guard_emergency_clock_ratio: float = 0.70
 
 
 def load_config(path: Optional[str]) -> Config:
@@ -118,9 +126,15 @@ def load_config(path: Optional[str]) -> Config:
         cfg.guard_enabled = t.getboolean("enabled", cfg.guard_enabled)
         on_raw = t.get("on_temp_c", "auto").strip().lower()
         off_raw = t.get("off_temp_c", "auto").strip().lower()
+        em_raw = t.get("emergency_temp_c", "auto").strip().lower()
         cfg.guard_on_temp_c = None if on_raw == "auto" else int(on_raw)
         cfg.guard_off_temp_c = None if off_raw == "auto" else int(off_raw)
+        cfg.guard_emergency_temp_c = None if em_raw == "auto" else int(em_raw)
         cfg.guard_power_ratio = min(0.99, max(0.50, t.getfloat("throttle_power_ratio", cfg.guard_power_ratio)))
+        cfg.guard_hold_seconds = max(0.0, t.getfloat("throttle_hold_seconds", cfg.guard_hold_seconds))
+        cfg.guard_emergency_clock_ratio = min(
+            0.95, max(0.40, t.getfloat("emergency_clock_ratio", cfg.guard_emergency_clock_ratio))
+        )
 
     return cfg
 
@@ -160,6 +174,12 @@ class Nvml:
         lib.nvmlDeviceGetPowerManagementLimitConstraints.restype = ctypes.c_int
         lib.nvmlDeviceSetPowerManagementLimit.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         lib.nvmlDeviceSetPowerManagementLimit.restype = ctypes.c_int
+        lib.nvmlDeviceGetMaxClockInfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+        lib.nvmlDeviceGetMaxClockInfo.restype = ctypes.c_int
+        lib.nvmlDeviceSetGpuLockedClocks.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        lib.nvmlDeviceSetGpuLockedClocks.restype = ctypes.c_int
+        lib.nvmlDeviceResetGpuLockedClocks.argtypes = [ctypes.c_void_p]
+        lib.nvmlDeviceResetGpuLockedClocks.restype = ctypes.c_int
 
     def init(self) -> int:
         return self.lib.nvmlInit_v2()
@@ -177,14 +197,22 @@ class GpuState:
     default_pl_mw: int
     min_pl_mw: int
     throttle_pl_mw: int
+    max_clock_mhz: int
+    emergency_clock_mhz: int
     has_power_read: bool
     has_power_limit: bool
+    has_clock_cap: bool
     on_temp_c: int
     off_temp_c: int
+    emergency_temp_c: int
     applied_fan: Optional[int] = None
     last_rise_time: float = 0.0
     power_ema_mw: Optional[float] = None
     throttled: bool = False
+    clock_capped: bool = False
+    last_stage1_trigger: float = 0.0
+    last_stage2_trigger: float = 0.0
+    last_above_off_time: float = 0.0
 
 
 def discover_gpus(nvml: Nvml, cfg: Config) -> List[GpuState]:
@@ -242,14 +270,22 @@ def discover_gpus(nvml: Nvml, cfg: Config) -> List[GpuState]:
             desired = int(def_pl.value * cfg.guard_power_ratio)
             throttle_pl = max(min_pl.value, min(def_pl.value, desired))
 
+        max_clk = ctypes.c_uint(0)
+        rc_clk = nvml.lib.nvmlDeviceGetMaxClockInfo(dev, NVML_CLOCK_GRAPHICS, ctypes.byref(max_clk))
+        has_clock_cap = rc_clk == 0 and max_clk.value >= 1000
+        emergency_clk = max(600, int(max_clk.value * cfg.guard_emergency_clock_ratio)) if has_clock_cap else 0
+
         slowdown = ctypes.c_uint(0)
         rc_sd = nvml.lib.nvmlDeviceGetTemperatureThreshold(dev, NVML_THRESHOLD_SLOWDOWN, ctypes.byref(slowdown))
         sd_val = int(slowdown.value) if (rc_sd == 0 and slowdown.value >= 70) else 89
 
-        on_c = cfg.guard_on_temp_c if cfg.guard_on_temp_c is not None else max(70, sd_val - 7)
-        off_c = cfg.guard_off_temp_c if cfg.guard_off_temp_c is not None else max(60, on_c - 6)
+        on_c = cfg.guard_on_temp_c if cfg.guard_on_temp_c is not None else max(70, sd_val - 11)
+        off_c = cfg.guard_off_temp_c if cfg.guard_off_temp_c is not None else max(60, on_c - 7)
         if off_c >= on_c:
             off_c = on_c - 4
+        em_c = cfg.guard_emergency_temp_c if cfg.guard_emergency_temp_c is not None else on_c + 3
+        if em_c <= on_c:
+            em_c = on_c + 2
 
         states.append(
             GpuState(
@@ -260,10 +296,14 @@ def discover_gpus(nvml: Nvml, cfg: Config) -> List[GpuState]:
                 default_pl_mw=int(def_pl.value),
                 min_pl_mw=int(min_pl.value),
                 throttle_pl_mw=throttle_pl,
+                max_clock_mhz=int(max_clk.value),
+                emergency_clock_mhz=emergency_clk,
                 has_power_read=has_power_read,
                 has_power_limit=has_power_limit,
+                has_clock_cap=has_clock_cap,
                 on_temp_c=on_c,
                 off_temp_c=off_c,
+                emergency_temp_c=em_c,
             )
         )
 
@@ -271,7 +311,7 @@ def discover_gpus(nvml: Nvml, cfg: Config) -> List[GpuState]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Hardware-agnostic NVIDIA NVML fan curve and thermal guard")
+    ap = argparse.ArgumentParser(description="Hardware-agnostic NVIDIA NVML fan curve and 2-stage thermal guard")
     ap.add_argument("-c", "--config", default="/etc/nvidia-fan-guard.conf", help="Path to INI config file")
     args = ap.parse_args()
 
@@ -303,16 +343,18 @@ def main() -> int:
 
         for g in gpus:
             tdp_info = f"TDP={g.default_pl_mw // 1000}W" if g.has_power_read else "TDP=n/a"
-            guard_info = (
-                f"soft-throttle={g.on_temp_c}C/{g.off_temp_c}C->{g.throttle_pl_mw // 1000}W"
-                if (cfg.guard_enabled and g.has_power_limit)
-                else "soft-throttle=off"
-            )
             ff_info = "feedforward=on" if (cfg.ff_enabled and g.has_power_read) else "feedforward=off"
+            if cfg.guard_enabled:
+                s1 = f"{g.on_temp_c}C->{g.throttle_pl_mw // 1000}W" if g.has_power_limit else "n/a"
+                s2 = f"{g.emergency_temp_c}C->{g.emergency_clock_mhz}MHz" if g.has_clock_cap else "n/a"
+                guard_info = f"guard[s1={s1}, s2={s2}, off={g.off_temp_c}C, hold={cfg.guard_hold_seconds:.0f}s]"
+            else:
+                guard_info = "guard=off"
             log(f"managing GPU {g.index} ({g.name}): fans={g.num_fans}, {tdp_info}, {ff_info}, {guard_info}")
 
         alpha = 1.0 - math.exp(-cfg.poll_seconds / cfg.ff_ema_seconds)
         max_down_step = max(1, int(round(cfg.ramp_down_pct_per_second * cfg.poll_seconds)))
+        cool_settle_sec = 3.0
 
         temp = ctypes.c_uint(0)
         pwr = ctypes.c_uint(0)
@@ -326,6 +368,59 @@ def main() -> int:
                     return 1
                 t_c = int(temp.value)
 
+                if t_c > g.off_temp_c:
+                    g.last_above_off_time = now
+
+                # --- Thermal Guard (Stage 1: Power Limit, Stage 2: Emergency Clock Cap) ---
+                if cfg.guard_enabled:
+                    if g.has_power_limit:
+                        if t_c >= g.on_temp_c:
+                            g.last_stage1_trigger = now
+                            if not g.throttled:
+                                if nvml.lib.nvmlDeviceSetPowerManagementLimit(g.handle, g.throttle_pl_mw) == 0:
+                                    g.throttled = True
+                                    log(
+                                        f"WARNING: GPU {g.index} temp={t_c}C >= {g.on_temp_c}C -> "
+                                        f"stage-1 power limit {g.throttle_pl_mw // 1000}W"
+                                    )
+                        elif (
+                            g.throttled
+                            and not g.clock_capped
+                            and t_c <= g.off_temp_c
+                            and (now - g.last_stage1_trigger) >= cfg.guard_hold_seconds
+                            and (now - g.last_above_off_time) >= cool_settle_sec
+                        ):
+                            if nvml.lib.nvmlDeviceSetPowerManagementLimit(g.handle, g.default_pl_mw) == 0:
+                                g.throttled = False
+                                log(
+                                    f"INFO: GPU {g.index} temp={t_c}C <= {g.off_temp_c}C (held) -> "
+                                    f"restored power limit {g.default_pl_mw // 1000}W"
+                                )
+
+                    if g.has_clock_cap:
+                        if t_c >= g.emergency_temp_c:
+                            g.last_stage2_trigger = now
+                            if not g.clock_capped:
+                                if nvml.lib.nvmlDeviceSetGpuLockedClocks(g.handle, 0, g.emergency_clock_mhz) == 0:
+                                    g.clock_capped = True
+                                    log(
+                                        f"WARNING: GPU {g.index} temp={t_c}C >= {g.emergency_temp_c}C -> "
+                                        f"stage-2 emergency clock cap {g.emergency_clock_mhz}MHz"
+                                    )
+                        elif (
+                            g.clock_capped
+                            and t_c <= g.off_temp_c
+                            and (now - g.last_stage2_trigger) >= cfg.guard_hold_seconds
+                            and (now - g.last_above_off_time) >= cool_settle_sec
+                        ):
+                            if nvml.lib.nvmlDeviceResetGpuLockedClocks(g.handle) == 0:
+                                g.clock_capped = False
+                                log(
+                                    f"INFO: GPU {g.index} temp={t_c}C <= {g.off_temp_c}C (held) -> "
+                                    f"unlocked GPU clocks"
+                                )
+
+                # --- Fan Curve + Power Feed-Forward ---
                 fan_from_temp = interp_curve(t_c, cfg.temp_curve)
                 fan_from_pwr = 0.0
 
@@ -339,7 +434,7 @@ def main() -> int:
                         tdp_ratio = g.power_ema_mw / float(g.default_pl_mw)
                         fan_from_pwr = interp_curve(tdp_ratio, cfg.ff_curve)
 
-                want_fan = int(round(min(100.0, max(0.0, max(fan_from_temp, fan_from_pwr)))))
+                want_fan = 100 if g.clock_capped else int(round(min(100.0, max(0.0, max(fan_from_temp, fan_from_pwr)))))
 
                 if g.applied_fan is None:
                     next_fan = want_fan
@@ -362,30 +457,16 @@ def main() -> int:
                             log(f"WARNING: GPU {g.index} fan {i} -> {next_fan}% failed (rc={rc_f})")
                     g.applied_fan = next_fan
 
-                if cfg.guard_enabled and g.has_power_limit:
-                    if not g.throttled and t_c >= g.on_temp_c:
-                        if nvml.lib.nvmlDeviceSetPowerManagementLimit(g.handle, g.throttle_pl_mw) == 0:
-                            g.throttled = True
-                            log(
-                                f"WARNING: GPU {g.index} temp={t_c}C >= {g.on_temp_c}C -> "
-                                f"soft-throttle power limit to {g.throttle_pl_mw // 1000}W"
-                            )
-                    elif g.throttled and t_c <= g.off_temp_c:
-                        if nvml.lib.nvmlDeviceSetPowerManagementLimit(g.handle, g.default_pl_mw) == 0:
-                            g.throttled = False
-                            log(
-                                f"INFO: GPU {g.index} temp={t_c}C <= {g.off_temp_c}C -> "
-                                f"restored power limit to {g.default_pl_mw // 1000}W"
-                            )
-
             time.sleep(cfg.poll_seconds)
 
         return 0
     finally:
-        log("stopping: restoring automatic fan control and default power limits")
+        log("stopping: restoring automatic fan control, default power limits, and unlocked clocks")
         for g in gpus:
             for i in range(g.num_fans):
                 nvml.lib.nvmlDeviceSetDefaultFanSpeed_v2(g.handle, i)
+            if g.clock_capped:
+                nvml.lib.nvmlDeviceResetGpuLockedClocks(g.handle)
             if g.throttled and g.default_pl_mw > 0:
                 nvml.lib.nvmlDeviceSetPowerManagementLimit(g.handle, g.default_pl_mw)
         nvml.shutdown()

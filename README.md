@@ -1,14 +1,14 @@
 # nvidia-fan-guard
 
-A lightweight, **zero-dependency Linux daemon** for NVIDIA GPUs that replaces sluggish or broken automatic fan control with a **fast-response fan curve**, **TDP-scaled power feed-forward**, and an **automatic thermal soft-throttle safety net** — built directly on **NVML** (`libnvidia-ml.so.1`) via Python `ctypes` and `systemd`.
+A lightweight, **zero-dependency Linux daemon** for NVIDIA GPUs that replaces sluggish or broken automatic fan control with a **fast-response fan curve**, **TDP-scaled power feed-forward**, and a **2-stage thermal safety net (power cap + emergency clock cap)** — built directly on **NVML** (`libnvidia-ml.so.1`) via Python `ctypes` and `systemd`.
 
-No X11, no `Coolbits`, no GUI, no third-party Python packages, and no GPU-specific hardcoded Watt limits. Works identically on **headless servers, Wayland, and X11**, and across single- or multi-GPU rigs.
+No X11, no `Coolbits`, no GUI, no third-party Python packages, and no GPU-specific hardcoded Watt or MHz limits. Works identically on **headless servers, Wayland, and X11**, and across single- or multi-GPU rigs.
 
 ---
 
 ## The Problem It Solves
 
-Modern AI/LLM and compute workloads on Linux — especially **long-context LLM prompt prefill** (`llama.cpp`, `vLLM`, `Basalt`, `Ollama`, diffusion, CUDA rendering) — jump a GPU from **10 W idle to 100% TDP in a fraction of a second**.
+Modern AI/LLM and compute workloads on Linux — especially **long-context LLM prompt prefill** (`llama.cpp`, `vLLM`, `Basalt`, `Ollama`, diffusion, CUDA rendering) — jump a GPU from **10 W idle to 100% TDP in a fraction of a second**, and multi-minute agentic loops can saturate case airflow.
 
 On several Linux NVIDIA driver / VBIOS combinations (frequently reported on **RTX 50-series / Blackwell** cards running NVIDIA Open Kernel Modules, and on GPUs with **Zero-RPM** or slow hardware fan-slew limiters):
 
@@ -25,7 +25,7 @@ On several Linux NVIDIA driver / VBIOS combinations (frequently reported on **RT
 
 ## How `nvidia-fan-guard` Works
 
-Instead of waiting for the GPU to already be overheating before spinning up the fans, `nvidia-fan-guard` combines three classic control-engineering mechanisms:
+Instead of waiting for the GPU to already be overheating before spinning up the fans, `nvidia-fan-guard` combines three control-engineering layers:
 
 1. **Power Feed-Forward (Proactive Ramp by % of TDP)**
    - Temperature is a *delayed effect*; electrical power draw is the *instantaneous cause*.
@@ -39,12 +39,14 @@ Instead of waiting for the GPU to already be overheating before spinning up the 
    - **Ramps DOWN smoothly** (e.g. `6%/s`) only after a configurable hold period (`4.0 s`), preventing annoying acoustic "sawtooth" cycling between requests.
    - Keeping a quiet non-zero idle floor (e.g. `40–45%`) eliminates Zero-RPM startup delay.
 
-3. **Thermal Soft-Throttle Safety Net**
-   - Many NVIDIA GPUs do not expose editable VBIOS thermal targets on Linux, leaving only a tiny margin (e.g. `3 °C`) between hardware slowdown (`89 °C`) and emergency shutdown (`92 °C`).
-   - If a GPU still reaches `on_temp_c` (configurable in °C or `auto` = `VBIOS slowdown - 7 °C`), `nvidia-fan-guard` temporarily lowers the GPU's NVML power limit (e.g. to `83%` of default TDP, clamped to the card's legal range) and automatically restores full TDP once cooled below `off_temp_c`.
+3. **2-Stage Thermal Safety Net (with Anti-Ping-Pong Hold Time)**
+   - Many NVIDIA GPUs do not expose editable VBIOS thermal targets on Linux and enforce a high minimum power limit (e.g. `150 W` floor on a `180 W` card), which may still overheat once case air saturates during continuous multi-minute workloads.
+   - **Stage 1 (`on_temp_c`):** lowers the GPU's NVML power limit (e.g. to `83%` of default TDP, clamped to the card's legal range).
+   - **Stage 2 (`emergency_temp_c`):** if temperature still climbs even at the minimum VBIOS power limit, forces fans to `100%` and temporarily caps the max graphics clock via NVML (`nvmlDeviceSetGpuLockedClocks`, default `70%` of the card's max boost clock). Because power scales with $V^2 \cdot f$, this drops real power draw well below the VBIOS power-limit floor and stops thermal runaway immediately.
+   - **Anti-ping-pong hold (`throttle_hold_seconds`, default `15 s`):** prevents brief sub-second dips between compute chunks from prematurely restoring full power before the heatsink has actually cooled below `off_temp_c` continuously.
 
 4. **Fail-Safe Shutdown**
-   - On `SIGTERM` / `SIGINT` (`systemctl stop`), the daemon cleanly restores **automatic GPU fan control** (`nvmlDeviceSetDefaultFanSpeed_v2`) and the **default power limit** on every managed GPU.
+   - On `SIGTERM` / `SIGINT` (`systemctl stop`), the daemon cleanly restores **automatic GPU fan control** (`nvmlDeviceSetDefaultFanSpeed_v2`), the **default power limit**, and **unlocked GPU clocks** on every managed GPU.
 
 ---
 
@@ -65,7 +67,7 @@ Measured at 10 Hz via NVML during a continuous 179k-token cold prompt prefill at
 - Linux with `systemd`
 - NVIDIA Linux driver providing `libnvidia-ml.so.1` (NVML, R520+ for `nvmlDeviceSetFanSpeed_v2`)
 - Python 3.8+ (standard library only — **zero pip packages**)
-- Root privileges (required by NVML to set fan speeds and power limits)
+- Root privileges (required by NVML to set fan speeds, power limits, and locked clocks)
 
 ---
 
@@ -87,7 +89,7 @@ nvidia-smi --query-gpu=fan.speed,temperature.gpu,power.draw,power.limit --format
 Example startup log:
 
 ```text
-[nvidia-fan-guard] managing GPU 0 (NVIDIA GeForce RTX 5060 Ti): fans=2, TDP=180W, feedforward=on, soft-throttle=82C/76C->150W
+[nvidia-fan-guard] managing GPU 0 (NVIDIA GeForce RTX 5060 Ti): fans=2, TDP=180W, feedforward=on, guard[s1=77C->150W, s2=80C->2163MHz, off=70C, hold=15s]
 ```
 
 ---
@@ -115,11 +117,17 @@ ema_seconds = 1.0
 points = 0.45:0, 0.65:70, 0.85:100
 
 [thermal_guard]
-# Soft-throttle safety net ("auto" = VBIOS slowdown - 7C / - 13C, or explicit °C)
+# 2-stage thermal safety net:
+#   Stage 1 (on_temp_c): lowers power limit to throttle_power_ratio of default TDP
+#   Stage 2 (emergency_temp_c): caps max graphics clock to emergency_clock_ratio of max clock
+# "auto" derives margins from each GPU's VBIOS slowdown threshold (on = slowdown - 11C, emergency = on + 3C, off = on - 7C)
 enabled = true
 on_temp_c = auto
+emergency_temp_c = auto
 off_temp_c = auto
+throttle_hold_seconds = 15.0
 throttle_power_ratio = 0.83
+emergency_clock_ratio = 0.70
 ```
 
 After editing `/etc/nvidia-fan-guard.conf`, apply changes with:
@@ -130,9 +138,8 @@ sudo systemctl restart nvidia-fan-guard
 
 ### Tuning Tips
 - **Quieter idle / cooler climate:** lower the idle floor (e.g. `45:35` or `40:30`) and shift the temperature points right.
-- **Hotter ambient / blower or compact cases:** raise the idle floor (`45:50`) and start power feed-forward earlier (`0.40:55, 0.60:80, 0.80:100`).
-- **Explicit thermal ceiling:** replace `on_temp_c = auto` / `off_temp_c = auto` with explicit temperatures such as `80` and `74`.
-- **Disable soft-throttle (fan curve only):** set `enabled = false` under `[thermal_guard]`.
+- **Hotter ambient / sustained multi-minute AI loops:** set explicit conservative thermal guard thresholds (e.g. `on_temp_c = 77`, `emergency_temp_c = 80`, `off_temp_c = 70`, `throttle_hold_seconds = 15.0`).
+- **Disable thermal guard (fan curve + feed-forward only):** set `enabled = false` under `[thermal_guard]`.
 
 ---
 
@@ -144,7 +151,7 @@ You can test the script directly in the foreground before enabling the service:
 sudo python3 /usr/local/sbin/nvidia-fan-guard.py --config /etc/nvidia-fan-guard.conf
 ```
 
-Press `Ctrl+C` at any time — the script immediately restores automatic GPU fan control and default power limits.
+Press `Ctrl+C` at any time — the script immediately restores automatic GPU fan control, default power limits, and unlocked clocks.
 
 ---
 
