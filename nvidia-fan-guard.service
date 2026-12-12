@@ -1,0 +1,12 @@
+[Unit]
+Description=NVIDIA NVML Fan Curve, Power Feed-Forward, and Thermal Guard
+After=nvidia-persistenced.service multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/nvidia-fan-guard.py --config /etc/nvidia-fan-guard.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
