@@ -116,6 +116,10 @@ enabled = true
 ema_seconds = 1.0
 points = 0.45:0, 0.65:70, 0.85:100
 
+[clocks]
+# Optional steady-state max graphics clock cap ("off", boost ratio like "0.84", or MHz like "2600")
+max_clock = off
+
 [thermal_guard]
 # 2-stage thermal safety net:
 #   Stage 1 (on_temp_c): lowers power limit to throttle_power_ratio of default TDP
@@ -139,6 +143,7 @@ sudo systemctl restart nvidia-fan-guard
 ### Tuning Tips
 - **Quieter idle / cooler climate:** lower the idle floor (e.g. `45:35` or `40:30`) and shift the temperature points right.
 - **Hotter ambient / sustained multi-minute AI loops:** set explicit conservative thermal guard thresholds (e.g. `on_temp_c = 77`, `emergency_temp_c = 80`, `off_temp_c = 70`, `throttle_hold_seconds = 15.0`).
+- **Taming V/F boost spikes on Blackwell / RTX 50-series:** set `max_clock = 0.84` (or an explicit MHz cap like `2600`) under `[clocks]` to prevent sudden boost-voltage excursions during idle/decode → prefill transitions without locking idle clocks high. Stage 2 restores back to `max_clock` after cooling, and stopping the service unlocks clocks cleanly.
 - **Disable thermal guard (fan curve + feed-forward only):** set `enabled = false` under `[thermal_guard]`.
 
 ---
